@@ -48,6 +48,52 @@ _perf_cpu_mask() {
   printf '%s' "$mask"
 }
 
+# _perf_cpulist_mask CPULIST — convert Linux cpulist (e.g. "0-3,8-11") into a
+# comma-separated 32-bit hex mask (capped at 64 CPUs, most-significant first).
+_perf_cpulist_mask() {
+  local list="$1" lo=0 hi=0 item a b c
+  local IFS=','
+  for item in $list; do
+    if [[ $item == *-* ]]; then
+      a="${item%%-*}"
+      b="${item##*-}"
+    else
+      a="$item"
+      b="$item"
+    fi
+    [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ ]] || continue
+    for ((c = a; c <= b && c < 64; c++)); do
+      if ((c < 32)); then
+        lo=$((lo | (1 << c)))
+      else
+        hi=$((hi | (1 << (c - 32))))
+      fi
+    done
+  done
+  if ((hi > 0)); then
+    printf '%08x,%08x' "$hi" "$lo"
+  else
+    printf '%08x' "$lo"
+  fi
+}
+
+# _perf_numa_mask IFACE CORES — scope RPS/XPS to the NIC's local NUMA node on
+# multi-node systems (>16 cores); falls back to _perf_cpu_mask otherwise.
+_perf_numa_mask() {
+  local iface="$1" cores="$2" node cpulist
+  if ((cores > 16)) && [[ -r /sys/class/net/${iface}/device/numa_node ]]; then
+    node="$(<"/sys/class/net/${iface}/device/numa_node")"
+    if [[ $node =~ ^[0-9]+$ ]] && [[ -r /sys/devices/system/node/node${node}/cpulist ]]; then
+      cpulist="$(<"/sys/devices/system/node/node${node}/cpulist")"
+      if [[ -n $cpulist ]]; then
+        _perf_cpulist_mask "$cpulist"
+        return 0
+      fi
+    fi
+  fi
+  _perf_cpu_mask "$cores"
+}
+
 # _perf_rps_beneficial IFACE CORES — RPS helps only when the NIC spreads
 # traffic across fewer hardware queues than we have cores to steer it onto.
 _perf_rps_beneficial() {
@@ -64,11 +110,11 @@ _perf_rps_beneficial() {
   ((nq < cores))
 }
 
-# _perf_plan IFACE MASK — emit "path<TAB>value" for every /sys tweak that
+# _perf_plan IFACE_LIST CORES — emit "path<TAB>value" for every /sys tweak that
 # applies on THIS host. Single source of truth for both live-apply and the
 # persisted boot script; only writable targets are listed.
 _perf_plan() {
-  local iface="$1" mask="$2" g q
+  local ifaces="$1" cores="$2" g q iface mask any_rps=0
   for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
     [[ -w $g ]] && printf '%s\t%s\n' "$g" performance
   done
@@ -76,10 +122,16 @@ _perf_plan() {
     printf '%s\t%s\n' /sys/kernel/mm/transparent_hugepage/enabled madvise
   [[ -w /sys/kernel/mm/transparent_hugepage/defrag ]] &&
     printf '%s\t%s\n' /sys/kernel/mm/transparent_hugepage/defrag madvise
-  if [[ -n $iface && -n $mask ]]; then
-    # RFS global flow table; per-queue counts complete the RFS hash.
-    [[ -w /proc/sys/net/core/rps_sock_flow_entries ]] &&
-      printf '%s\t%s\n' /proc/sys/net/core/rps_sock_flow_entries 32768
+  while IFS= read -r iface; do
+    [[ -n $iface ]] || continue
+    _perf_rps_beneficial "$iface" "$cores" || continue
+    mask="$(_perf_numa_mask "$iface" "$cores")"
+    [[ -n $mask ]] || continue
+    if ((any_rps == 0)); then
+      [[ -w /proc/sys/net/core/rps_sock_flow_entries ]] &&
+        printf '%s\t%s\n' /proc/sys/net/core/rps_sock_flow_entries 32768
+      any_rps=1
+    fi
     for q in /sys/class/net/"$iface"/queues/rx-*; do
       [[ -w $q/rps_cpus ]] && printf '%s\t%s\n' "$q/rps_cpus" "$mask"
       [[ -w $q/rps_flow_cnt ]] && printf '%s\t%s\n' "$q/rps_flow_cnt" 4096
@@ -87,11 +139,7 @@ _perf_plan() {
     for q in /sys/class/net/"$iface"/queues/tx-*; do
       [[ -w $q/xps_cpus ]] && printf '%s\t%s\n' "$q/xps_cpus" "$mask"
     done
-  fi
-  # Value-producing helper: never leak the exit status of a trailing loop/guard
-  # into the bare `plan="$(_perf_plan …)"` capture under errexit. On a host with
-  # a read-only /sys (unprivileged LXC) every -w test above is false and the
-  # plan is simply empty — the caller then skips the step cleanly.
+  done <<<"$ifaces"
   return 0
 }
 
@@ -128,17 +176,14 @@ _perf_write_boot() {
 # perf_apply — Quick/Custom Optimize step. 0=applied, 2=nothing applicable,
 # 3=applied but some targets were read-only.
 perf_apply() {
-  local cores iface mask='' rps=0
+  local cores ifaces rps=0
   cores="$(cpu_cores)"
   [[ $cores =~ ^[0-9]+$ ]] || cores=1
-  iface="$(net_default_iface)" || iface=''
-  if _perf_rps_beneficial "$iface" "$cores"; then
-    mask="$(_perf_cpu_mask "$cores")"
-    rps=1
-  fi
+  ifaces="$(net_public_ifaces)" || ifaces=''
 
   local plan
-  plan="$(_perf_plan "$iface" "$mask")"
+  plan="$(_perf_plan "$ifaces" "$cores")"
+  [[ $plan == *rps_cpus* ]] && rps=1
   if [[ -z $plan ]]; then
     log_info "perf: nothing applicable (no cpufreq, THP or RPS on this host)."
     return 2

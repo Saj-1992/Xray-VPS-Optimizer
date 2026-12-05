@@ -263,6 +263,30 @@ net_default_iface() {
   awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<<"$route"
 }
 
+# net_public_ifaces — all UP physical/VLAN interfaces with global scope
+# addresses (excluding lo, docker*, br-*, veth*, wg*, tun*). Falls back to
+# net_default_iface when none match.
+net_public_ifaces() {
+  has_cmd ip || return 0
+  local ifaces='' dev
+  ifaces="$(ip -o link show up 2>/dev/null |
+    awk -F': ' '{print $2}' |
+    sed 's/@.*//' |
+    grep -vE '^(lo|docker|br-|veth|virbr|tun|tap|wg)')" || ifaces=''
+  local found=0
+  while IFS= read -r dev; do
+    [[ -n $dev ]] || continue
+    if ip addr show dev "$dev" scope global 2>/dev/null | grep -qE '^[[:space:]]*inet6? '; then
+      printf '%s\n' "$dev"
+      found=1
+    fi
+  done <<<"$ifaces"
+  if ((found == 0)); then
+    net_default_iface
+  fi
+  return 0
+}
+
 net_default_gw() {
   has_cmd ip || return 0
   local route

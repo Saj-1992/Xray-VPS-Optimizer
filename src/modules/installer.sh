@@ -40,7 +40,7 @@ node_backup() {
 
   mkdir -p "$ST_NODE_BACKUP_DIR"
   local archive="${ST_NODE_BACKUP_DIR}/node-config-${ST_RUN_ID}.tar.gz"
-  if ! tar -czf "$archive" "${found[@]}" 2>>"$ST_LOG_FILE"; then
+  if ! (umask 077 && tar -czf "$archive" "${found[@]}" 2>>"$ST_LOG_FILE"); then
     log_error "Creating ${archive} failed — see the log."
     return 1
   fi
@@ -134,6 +134,18 @@ _app_manager_hint() {
 
 app_status() {
   local app
+  if ((ST_OPT_JSON)); then
+    local first=1
+    printf '{"apps":['
+    for app in pg-node marzban-node xui 3xui; do
+      ((first)) || printf ','
+      first=0
+      printf '{"id":"%s","label":"%s","state":"%s"}' \
+        "$app" "$(json_escape "$(_app_label "$app")")" "$(json_escape "$(_app_state "$app")")"
+    done
+    printf ']}\n'
+    return 0
+  fi
   ui_section "Panels and nodes"
   for app in pg-node marzban-node xui 3xui; do
     ui_kv "$(_app_label "$app")" "$(_app_state "$app")"

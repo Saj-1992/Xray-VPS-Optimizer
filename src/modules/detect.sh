@@ -40,6 +40,7 @@ detect_stack() {
   # ships both as "marzban-node" and, since the rename, plain "marznode".
   _detect_match "$containers" 'marzban[-_]node|marznode' && _detect_add 'marzban-node'
   _detect_match "$containers" 'pg[-_]node|pasarguard' && _detect_add 'pg-node'
+  _detect_match "$containers" 'remnanode' && _detect_add 'marzban-node'
   if _detect_match "$containers" 'marzban|marzneshin' &&
     ! _detect_match "$containers" 'marzban[-_]node|marznode'; then
     _detect_add 'marzban-panel'
@@ -52,11 +53,14 @@ detect_stack() {
   _detect_match "$containers" 'wgdashboard|wg-easy' && _detect_add 'wg-dashboard'
 
   if has_cmd systemctl; then
-    systemctl is-active --quiet x-ui 2>/dev/null && _detect_add 'x-ui'
-    systemctl is-active --quiet xray 2>/dev/null && _detect_add 'xray'
-    systemctl is-active --quiet sing-box 2>/dev/null && _detect_add 'sing-box'
-    systemctl is-active --quiet hysteria-server 2>/dev/null && _detect_add 'hysteria'
-    systemctl is-active --quiet openvpn 2>/dev/null && _detect_add 'openvpn'
+    local units
+    units="$(systemctl list-units --type=service --state=running --no-legend 2>/dev/null | awk '{print $1}')" || units=''
+    _detect_match "$units" '^x-ui\.service$' && _detect_add 'x-ui'
+    _detect_match "$units" '^xray(@.*)?\.service$' && _detect_add 'xray'
+    _detect_match "$units" '^sing-box(@.*)?\.service$' && _detect_add 'sing-box'
+    _detect_match "$units" '^hysteria(-server)?(@.*)?\.service$' && _detect_add 'hysteria'
+    _detect_match "$units" '^openvpn(@.*)?\.service$' && _detect_add 'openvpn'
+    _detect_match "$units" '^wg-quick@.*\.service$' && _detect_add 'wireguard'
   fi
 
   if has_cmd wg && [[ -n "$(wg show interfaces 2>/dev/null)" ]]; then

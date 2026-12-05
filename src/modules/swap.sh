@@ -85,8 +85,12 @@ _swap_zram_setup() {
     log_error "zram kernel module unavailable on this system."
     return 1
   fi
-  # lz4 beats the default algorithm on weak vCPUs; not fatal when missing.
-  echo lz4 >/sys/block/zram0/comp_algorithm 2>/dev/null || true
+  # zstd gives ~30-40% better compression ratio on modern kernels; lz4 fallback.
+  local algo='lz4'
+  if [[ -r /sys/block/zram0/comp_algorithm ]] && grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null; then
+    algo='zstd'
+  fi
+  echo "$algo" >/sys/block/zram0/comp_algorithm 2>/dev/null || true
   if ! echo "${size_mb}M" >/sys/block/zram0/disksize 2>>"$ST_LOG_FILE"; then
     log_error "Could not size /dev/zram0."
     return 1
@@ -107,7 +111,7 @@ Description=ServerTools zram swap (oneshot, exits after boot)
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash -c 'modprobe zram && { echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null; true; } && echo ${size_mb}M > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0'
+ExecStart=/bin/bash -c 'modprobe zram && { echo ${algo} > /sys/block/zram0/comp_algorithm 2>/dev/null; true; } && echo ${size_mb}M > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0'
 ExecStop=/bin/bash -c 'swapoff /dev/zram0 && echo 1 > /sys/block/zram0/reset'
 
 [Install]

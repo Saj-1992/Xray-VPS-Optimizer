@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.17.0] — 2026-12-05
+
+Full 30-item expert panel engineering & reliability upgrade.
+
+### Security & Fixes
+
+- **Fixed `DOCKER-USER` flush conflict (`security_docker_ufw`)**: moved Docker+UFW guard rules into a dedicated `st-docker-guard` chain hooked after `st-isp-fwd` (preserving ISP blocking for containers), added IPv6 support, and persisted via `server-tools-docker-guard.service`.
+- **Synced `security_ssh_port` with ISP blocker & fail2ban**: changing SSH port now refreshes `st-isp-in` during and after the dual-port transition and reloads `fail2ban`.
+- **Node config backup (`node_backup`)**: enforces `umask 077` during archive creation so private keys are never briefly world-readable.
+- **Optional control-port flood guard (`security_flood_guard`)**: per-IP `hashlimit` rate limiting on SSH/panel ports (explicitly excluding VPN data ports).
+
+### Added & Improved
+
+- **Native `nftables` backend**: `isp_fw.sh` and `vpn.sh` (`vpn_mss_clamp`, `mss_verify`) now support pure-`nftables` hosts (`inet server_tools_isp`, `inet server_tools_mss`) without requiring `iptables` or `ipset`.
+- **Multi-interface support (`net_public_ifaces`)**: applies `tc qdisc`, `accept_ra`, `RPS/XPS`, and `DOCKER-USER` guard across all UP public/VLAN interfaces.
+- **Kernel & Performance**: persisted `anti_flood` in `config` + `fleet.sh`, dual-path `nf_conntrack_buckets` + `hashsize` live resize, `zstd` preference over `lz4` in `zram`, NUMA-aware RPS/XPS masking (`_perf_numa_mask`), and adaptive `netdev_budget` (`1200/10000` on L/XL forwarding tiers).
+- **VPN & Tunnel Ops**: extended `detect_stack` / `priority_detect` (`xray@*`, `sing-box@*`, `wg-quick@*`, `remnanode`), fixed `priority_boot` multi-container wait, per-tunnel (`wg*`/`tun*`/`tap*`/`gre*`) MTU alignment, `time_verify` (NTP clock offset check), `certs_check` (TLS expiry <7d), and `python3`/`jq` `daemon.json` `default-ulimits` merge.
+- **Diagnostics & Innovation**: `st advise` (`doctor_advise` kernel counter correlation), `st diff FILE` (`config_diff`), Before → After Benchmark Card after optimize, `preflight_check`, multi-point `snapshot.tsv` history, `TcpExt` counters, `tools_port_audit`, `tools_cc_benchmark`, and `--json` for `st isp status` & `st setup status`.
+- **Architecture & Testing**: split `tools.sh` into `diag.sh` (read-only) and `ops.sh` (mutating), added `ST_ROOT` (`ST_TEST_MODE=1`) rootless integration harness (`tests/integration.sh`), and expanded `tests/unit.sh` to 95+ checks.
+
 ## [2.16.0] — 2026-11-18
 
 Network engineering & daily VPN ops toolkit expansion.

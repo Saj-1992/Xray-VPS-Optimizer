@@ -85,7 +85,7 @@ manifest_latest_run() {
 # waits behind someone who left the menu open). It is re-entrant, and child
 # processes started by us inherit ST_LOCKED and do not lock again.
 
-readonly ST_LOCK_FILE='/run/lock/server-tools.lock'
+readonly ST_LOCK_FILE="${_st_root}/run/lock/server-tools.lock"
 
 # st_locked FUNCTION [ARGS...] — run FUNCTION holding the lock; waits up to 120 s.
 # Without flock (or when the lock file cannot be opened) FUNCTION still runs,

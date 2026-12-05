@@ -26,6 +26,8 @@ Actions (no action starts the interactive menu):
   --auto                Non-interactive optimize: base layer + detected profile
   --dry-run             Show the plan and exact sysctl diff, apply NOTHING
   --verify              Check whether everything applied is still in effect
+  advise                Analyze live kernel counters and suggest tuning
+  diff FILE             Compare this host's config against an exported file
   --report              Print + save a plain-text support report
   --rollback            Revert the latest recorded run and exit
   --rollback-original   Restore the state from before ServerTools ever ran
@@ -128,6 +130,13 @@ main() {
         ;;
       --dry-run) action="dryrun" ;;
       --verify | --doctor) action="verify" ;;
+      advise | --advise) action="advise" ;;
+      diff | --diff)
+        action="diff"
+        _need_value "$1" "${2:-}"
+        shift
+        ST_CONFIG_ARG="$1"
+        ;;
       --report) action="report" ;;
       --install) action="install" ;;
       --update) action="update" ;;
@@ -299,6 +308,14 @@ main() {
       ST_OPT_BATCH=1
       detect_stack
       doctor_run || st_escalate_exit $?
+      ;;
+    advise)
+      ST_OPT_BATCH=1
+      doctor_advise
+      ;;
+    diff)
+      ST_OPT_BATCH=1
+      config_diff "$ST_CONFIG_ARG" || st_escalate_exit $?
       ;;
     report)
       ST_OPT_BATCH=1

@@ -37,3 +37,27 @@ EOF
   ((did_anything)) || return 2
   return "$rc"
 }
+
+# time_verify — 0 when clock is NTP-synchronized, 2 in containers / no tool,
+# 3 when unsynchronized or offset > 5s (Reality/TLS handshakes break on skew).
+time_verify() {
+  if declare -F _sysctl_in_container >/dev/null 2>&1 && _sysctl_in_container; then
+    return 2
+  fi
+  if has_cmd chronyc; then
+    local offset
+    offset="$(chronyc tracking 2>/dev/null | awk '/System time/ {gsub(/-/, "", $4); print $4; exit}')" || offset=''
+    if [[ -n $offset ]]; then
+      awk -v o="$offset" 'BEGIN {exit (o + 0 > 5.0) ? 3 : 0}' && return 0 || return 3
+    fi
+  fi
+  if has_cmd timedatectl; then
+    local synced
+    synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" || synced=''
+    case "$synced" in
+      yes) return 0 ;;
+      no) return 3 ;;
+    esac
+  fi
+  return 2
+}

@@ -17,7 +17,8 @@
 readonly ST_RUNTIME_ORIGINAL="${ST_LIB_DIR}/original-runtime.tsv"
 readonly -a ST_PERSIST_UNITS=(
   server-tools-perf server-tools-zram server-tools-dns
-  server-tools-mss server-tools-notrack server-tools-boost server-tools-isp
+  server-tools-mss server-tools-notrack server-tools-boost
+  server-tools-isp server-tools-docker-guard
 )
 
 # persist_ensure_st — units call back into `st`, so it must be installed. It is
@@ -242,13 +243,17 @@ runtime_revert_prepass() {
   entries="$(awk -F'\t' -v run="$run" 'NR > 1 && (run == "all" || $2 == run) {print $4}' "$ST_MANIFEST_FILE" 2>/dev/null)" || entries=''
   [[ -n $entries ]] || return 0
 
-  if grep -q 'server-tools-isp.service' <<<"$entries" && has_cmd iptables; then
+  if grep -q 'server-tools-isp.service' <<<"$entries" && { has_cmd iptables || has_cmd nft; }; then
     _isp_teardown
     local key
     for key in isp_ids isp_ports isp_proto isp_wl isp_wports isp_mode; do
       config_set "$key" ''
     done
     printf '  %s  Iran ISP blocker: rules and sets removed%s\n' "$(ui_badge ok)" "$C_RESET"
+  fi
+  if grep -q 'server-tools-docker-guard.service' <<<"$entries" && has_cmd iptables; then
+    declare -F _docker_guard_teardown >/dev/null 2>&1 && _docker_guard_teardown
+    printf '  %s  Docker + UFW guard: live rules removed%s\n' "$(ui_badge ok)" "$C_RESET"
   fi
   if grep -qE 'server-tools-mss.service|/etc/ufw/before.rules' <<<"$entries" && has_cmd iptables; then
     local tool

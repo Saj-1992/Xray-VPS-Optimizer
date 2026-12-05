@@ -244,11 +244,83 @@ _isp_teardown_family() {
   fi
 }
 
+# _isp_use_nft — true on pure-nftables hosts without iptables.
+_isp_use_nft() {
+  ! has_cmd iptables && has_cmd nft
+}
+
+# _isp_nft_teardown — remove the native nftables table if present.
+_isp_nft_teardown() {
+  has_cmd nft || return 0
+  nft list table inet server_tools_isp >/dev/null 2>&1 &&
+    nft delete table inet server_tools_isp 2>>"$ST_LOG_FILE" || true
+}
+
+# _isp_nft_apply — native nftables backend (inet server_tools_isp) with
+# auto-merged interval sets for IPv4 + IPv6.
+_isp_nft_apply() {
+  _isp_prepare_lists
+  local ssh_port ports proto v4_elems v4_wl v6_elems v6_wl
+  ssh_port="$(detect_ssh_port)"
+  ports="$(config_get isp_ports all)"
+  proto="$(config_get isp_proto both)"
+  v4_elems="$(_isp_ranges 4 | paste -sd, -)"
+  v4_wl="$(_isp_wl_items 4 | paste -sd, -)"
+  v6_elems="$(_isp_ranges 6 | paste -sd, -)"
+  v6_wl="$(_isp_wl_items 6 | paste -sd, -)"
+
+  local script
+  script="$(
+    printf 'table inet server_tools_isp\n'
+    printf 'delete table inet server_tools_isp\n'
+    printf 'table inet server_tools_isp {\n'
+    printf '  set st_isp_v4 { type ipv4_addr; flags interval; auto-merge; %s }\n' "${v4_elems:+elements = { ${v4_elems} \}}"
+    printf '  set st_isp_wl4 { type ipv4_addr; flags interval; auto-merge; %s }\n' "${v4_wl:+elements = { ${v4_wl} \}}"
+    printf '  set st_isp_v6 { type ipv6_addr; flags interval; auto-merge; %s }\n' "${v6_elems:+elements = { ${v6_elems} \}}"
+    printf '  set st_isp_wl6 { type ipv6_addr; flags interval; auto-merge; %s }\n' "${v6_wl:+elements = { ${v6_wl} \}}"
+    local ch hook
+    for ch in input forward; do
+      hook="$ch"
+      printf '  chain %s {\n' "$ch"
+      printf '    type filter hook %s priority -10; policy accept;\n' "$hook"
+      printf '    ip saddr @st_isp_wl4 return\n'
+      printf '    ip6 saddr @st_isp_wl6 return\n'
+      [[ $ch == input ]] && printf '    tcp dport %s return\n' "$ssh_port"
+      if [[ $ports == all ]]; then
+        printf '    ip saddr @st_isp_v4 drop\n'
+        printf '    ip6 saddr @st_isp_v6 drop\n'
+      else
+        local p_nft="{ ${ports//,/, } }"
+        if [[ $proto == tcp || $proto == both ]]; then
+          printf '    tcp dport %s ip saddr @st_isp_v4 drop\n' "$p_nft"
+          printf '    tcp dport %s ip6 saddr @st_isp_v6 drop\n' "$p_nft"
+        fi
+        if [[ $proto == udp || $proto == both ]]; then
+          printf '    udp dport %s ip saddr @st_isp_v4 drop\n' "$p_nft"
+          printf '    udp dport %s ip6 saddr @st_isp_v6 drop\n' "$p_nft"
+        fi
+      fi
+      printf '  }\n'
+    done
+    printf '}\n'
+  )"
+  printf '%s\n' "$script" | nft -f - 2>>"$ST_LOG_FILE" || return 1
+  _isp_nft_fingerprint >"${ST_ISP_DIR}/.loaded"
+}
+
+_isp_nft_fingerprint() {
+  local c4 c6=0
+  c4="$(_isp_ranges 4 | cksum | awk '{print $1}')"
+  c6="$(_isp_ranges 6 | cksum | awk '{print $1}')"
+  printf 'nft %s %s\n' "$c4" "$c6"
+}
+
 # _isp_teardown — remove everything the blocker put into the kernel (both
 # families) and its boot unit. The saved settings stay.
 _isp_teardown() {
   _isp_teardown_family 4
   _isp_teardown_family 6
+  _isp_nft_teardown
   rm -f "${ST_ISP_DIR}/.loaded"
   if [[ -f $ST_ISP_UNIT ]] && has_cmd systemctl; then
     systemctl disable server-tools-isp.service >/dev/null 2>>"$ST_LOG_FILE" ||
@@ -362,19 +434,20 @@ isp_apply() {
     log_info "ISP blocker: nothing blocked, rules removed."
     return 0
   fi
-  if ! has_cmd iptables; then
-    if has_cmd nft; then
-      log_warn "Host uses pure nftables without iptables — offering iptables (iptables-nft compatibility)."
-    fi
-    if ((ST_OPT_BATCH == 0)) && ui_confirm_yes "iptables is not installed. Install iptables now?"; then
-      pkg_install iptables || {
-        log_error "iptables installation failed — see the log."
-        return 1
-      }
-    else
-      log_error "iptables is not available (install iptables / iptables-nft)."
+  if _isp_use_nft; then
+    _isp_nft_apply || {
+      log_error "Could not load nftables ISP blocker rules — see the log."
       return 1
-    fi
+    }
+    _isp_write_unit || rc=3
+    _isp_kill_sessions
+    isp_verify || rc=3
+    log_info "ISP blocker applied via nftables (isps=$(config_get isp_ids ''), ports=$(config_get isp_ports all), rc=${rc})."
+    return "$rc"
+  fi
+  if ! has_cmd iptables; then
+    log_error "Neither iptables nor nftables (nft) is available."
+    return 1
   fi
   if ! has_cmd ipset; then
     # Asked for interactively; a CLI call (st isp ...) is already the consent.
@@ -413,6 +486,10 @@ isp_restore() {
   fi
   _isp_migrate
   [[ -n "$(config_get isp_ids '')" ]] || return 0
+  if _isp_use_nft; then
+    _isp_nft_apply
+    return
+  fi
   has_cmd ipset && has_cmd iptables || return 1
   _isp_load_all && _isp_install_rules
 }
@@ -445,6 +522,12 @@ _isp_verify_family() {
 isp_verify() {
   local saved
   [[ -n "$(config_get isp_ids '')" ]] || return 2
+  if _isp_use_nft; then
+    nft list table inet server_tools_isp >/dev/null 2>&1 || return 3
+    saved="$(cat "${ST_ISP_DIR}/.loaded" 2>/dev/null)" || saved=''
+    [[ $saved == "$(_isp_nft_fingerprint)" ]] || return 3
+    return 0
+  fi
   has_cmd iptables && has_cmd ipset || return 3
   _isp_verify_family 4 || return 3
   if _isp_v6_active; then

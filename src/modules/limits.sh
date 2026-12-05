@@ -5,8 +5,8 @@
 # a clean file removal (legacy v1 mutated /etc/systemd/system.conf in place).
 # ============================================================================
 
-readonly ST_LIMITS_FILE='/etc/security/limits.d/99-server-tools.conf'
-readonly ST_SYSTEMD_DROPIN='/etc/systemd/system.conf.d/99-server-tools.conf'
+readonly ST_LIMITS_FILE="${_st_root}/etc/security/limits.d/99-server-tools.conf"
+readonly ST_SYSTEMD_DROPIN="${_st_root}/etc/systemd/system.conf.d/99-server-tools.conf"
 
 # Set when limits were (re)written this run — running services keep their
 # old nofile until restarted, so the optimizer offers a restart afterwards.
@@ -70,7 +70,39 @@ limits_docker_ulimits() {
       printf '%sAlready configured%s in %s.\n' "$C_OK" "$C_RESET" "$daemon"
       return 0
     fi
-    printf '%s exists and cannot be edited safely without a JSON parser.\n' "$daemon"
+    if has_cmd python3 || has_cmd jq; then
+      printf '%s exists; ServerTools can safely merge default-ulimits into it.\n' "$daemon"
+      printf '%sRestarting Docker briefly interrupts every container on this host.%s\n' "$C_WARN" "$C_RESET"
+      ui_confirm "Merge default-ulimits and restart Docker now?" || return 2
+      local tmp="${daemon}.st-tmp"
+      if has_cmd python3; then
+        python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+data["default-ulimits"] = {"nofile": {"Name": "nofile", "Soft": 1048576, "Hard": 1048576}}
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+' "$daemon" "$tmp" 2>>"$ST_LOG_FILE"
+      else
+        jq '. + {"default-ulimits":{"nofile":{"Name":"nofile","Soft":1048576,"Hard":1048576}}}' "$daemon" >"$tmp" 2>>"$ST_LOG_FILE"
+      fi
+      if [[ -s $tmp ]]; then
+        st_track_file "$daemon"
+        mv -f "$tmp" "$daemon"
+        if has_cmd systemctl && systemctl restart docker 2>>"$ST_LOG_FILE"; then
+          printf '%sDone.%s Merged default-ulimits and restarted Docker.\n' "$C_OK" "$C_RESET"
+          log_info "Merged default-ulimits into ${daemon}."
+          return 0
+        fi
+        log_error "Docker restart failed — daemon.json is tracked for rollback."
+        return 1
+      fi
+      rm -f "$tmp"
+      log_warn "Could not parse ${daemon} — falling back to manual instructions."
+    fi
+    printf '%s exists and cannot be edited safely without python3 or jq.\n' "$daemon"
     printf 'Add this block yourself, then run: systemctl restart docker\n\n'
     printf '  "default-ulimits": { "nofile": { "Name": "nofile", "Soft": 1048576, "Hard": 1048576 } }\n\n'
     return 3

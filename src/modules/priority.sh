@@ -19,7 +19,7 @@ readonly ST_PRIO_CPU_WEIGHT=200  # systemd default is 100
 readonly ST_PRIO_CPU_SHARES=2048 # docker default is 1024
 readonly ST_PRIO_NOFILE=1048576
 readonly ST_PRIO_UNIT='/etc/systemd/system/server-tools-boost.service'
-readonly ST_PRIO_REGEX='marzban|marznode|pg[-_]?node|pasarguard|gozargah|x-?ui|xray|hiddify|sing-?box|hysteria|wireguard|wg-'
+readonly ST_PRIO_REGEX='marzban|marznode|remnanode|pg[-_]?node|pasarguard|gozargah|x-?ui|xray|hiddify|sing-?box|hysteria|wireguard|wg-'
 readonly -a ST_PRIO_SERVICES=(xray x-ui sing-box hysteria-server)
 
 # Filled by priority_detect: service names, and "engine<TAB>name" lines.
@@ -30,13 +30,17 @@ ST_PRIO_CTR_TARGETS=()
 priority_detect() {
   ST_PRIO_SVC_TARGETS=()
   ST_PRIO_CTR_TARGETS=()
-  local svc engine line
+  local svc engine line unit
   if has_cmd systemctl; then
-    for svc in "${ST_PRIO_SERVICES[@]}"; do
-      if systemctl is-active --quiet "$svc" 2>/dev/null; then
-        ST_PRIO_SVC_TARGETS+=("$svc")
-      fi
-    done
+    while IFS= read -r unit; do
+      [[ -n $unit ]] || continue
+      svc="${unit%.service}"
+      case "$svc" in
+        xray | xray@* | x-ui | sing-box | sing-box@* | hysteria-server | hysteria@*)
+          ST_PRIO_SVC_TARGETS+=("$svc")
+          ;;
+      esac
+    done < <(systemctl list-units --type=service --state=running --no-legend 2>/dev/null | awk '{print $1}' || true)
   fi
   for engine in docker podman; do
     has_cmd "$engine" || continue
@@ -231,17 +235,24 @@ priority_step() {
 }
 
 # priority_boot — `st boost`: what the boot unit runs. Containers may still be
-# starting, so it waits (ST_BOOST_WAIT seconds at most) for the first one.
+# starting, so it waits up to ST_BOOST_WAIT seconds until all known proxy
+# containers are up (or a 15 s settle window after the first one appears).
 priority_boot() {
   if [[ ${ST_LOCKED:-0} != 1 ]]; then
     st_locked priority_boot
     return
   fi
-  local waited=0 limit="${ST_BOOST_WAIT:-0}"
+  local waited=0 limit="${ST_BOOST_WAIT:-0}" expected=0 engine first_seen=-1
+  for engine in docker podman; do
+    has_cmd "$engine" || continue
+    expected=$((expected + $("$engine" ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null | grep -icE "$ST_PRIO_REGEX" || true)))
+  done
   while ((waited < limit)); do
     priority_detect
     if ((${#ST_PRIO_CTR_TARGETS[@]} > 0)); then
-      break
+      ((expected > 0 && ${#ST_PRIO_CTR_TARGETS[@]} >= expected)) && break
+      ((first_seen < 0)) && first_seen=$waited
+      ((waited - first_seen >= 15)) && break
     fi
     sleep 5
     waited=$((waited + 5))
