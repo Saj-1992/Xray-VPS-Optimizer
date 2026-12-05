@@ -346,6 +346,10 @@ security_ssh_port() {
     log_error "Could not reload ${svc} — reverted."
     return 1
   }
+  # Ensure ISP blocker exempts the new SSH port before the user tests it.
+  if [[ -n "$(config_get isp_ids '')" ]] && declare -F isp_apply >/dev/null 2>&1; then
+    isp_apply >/dev/null 2>>"$ST_LOG_FILE" || log_warn "Could not refresh ISP blocker for new SSH port."
+  fi
 
   printf '\n%sBoth ports %s and %s are now listening.%s\n' "$C_OK" "$new_port" "$cur_port" "$C_RESET"
   printf 'Open a SECOND terminal and test: ssh -p %s user@this-server\n' "$new_port"
@@ -359,6 +363,12 @@ security_ssh_port() {
       if has_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
         ufw delete allow "${cur_port}/tcp" >/dev/null 2>&1 || true
       fi
+      if [[ -n "$(config_get isp_ids '')" ]] && declare -F isp_apply >/dev/null 2>&1; then
+        isp_apply >/dev/null 2>>"$ST_LOG_FILE" || log_warn "Could not refresh ISP blocker."
+      fi
+      if has_cmd fail2ban-client && systemctl is-active --quiet fail2ban 2>/dev/null; then
+        fail2ban-client reload >/dev/null 2>>"$ST_LOG_FILE" || log_warn "fail2ban reload failed."
+      fi
       printf '%sSSH switched to port %s (old port %s closed).%s\n' "$C_OK" "$new_port" "$cur_port" "$C_RESET"
       log_info "SSH port switched from ${cur_port} to ${new_port}."
     else
@@ -368,15 +378,64 @@ security_ssh_port() {
   else
     rm -f "$dropin"
     systemctl reload "$svc" 2>>"$ST_LOG_FILE" || systemctl restart "$svc" 2>>"$ST_LOG_FILE" || true
+    if [[ -n "$(config_get isp_ids '')" ]] && declare -F isp_apply >/dev/null 2>&1; then
+      isp_apply >/dev/null 2>>"$ST_LOG_FILE" || true
+    fi
     printf '%sReverted to SSH port %s.%s\n' "$C_WARN" "$cur_port" "$C_RESET"
     log_info "SSH port switch cancelled; reverted to ${cur_port}."
   fi
   return 0
 }
 
-# security_docker_ufw — close the Docker+UFW bypass by managing DOCKER-USER:
-# allow established/related and explicitly chosen ports, drop other external
-# traffic to published container ports.
+readonly ST_DOCKER_GUARD_CHAIN='st-docker-guard'
+readonly ST_DOCKER_GUARD_SCRIPT='/etc/server-tools/docker-guard.sh'
+readonly ST_DOCKER_GUARD_UNIT='/etc/systemd/system/server-tools-docker-guard.service'
+
+_docker_guard_teardown() {
+  local tool
+  for tool in iptables ip6tables; do
+    has_cmd "$tool" || continue
+    while "$tool" -D DOCKER-USER -j "$ST_DOCKER_GUARD_CHAIN" 2>/dev/null; do
+      :
+    done
+    if "$tool" -n -L "$ST_DOCKER_GUARD_CHAIN" >/dev/null 2>&1; then
+      "$tool" -F "$ST_DOCKER_GUARD_CHAIN" 2>>"$ST_LOG_FILE" || true
+      "$tool" -X "$ST_DOCKER_GUARD_CHAIN" 2>>"$ST_LOG_FILE" || true
+    fi
+  done
+}
+
+# _docker_guard_apply_tool TOOL IFACES PORTS — install st-docker-guard without
+# flushing DOCKER-USER (preserving st-isp-fwd at rule 1).
+_docker_guard_apply_tool() {
+  local tool="$1" ifaces="$2" allow_ports="$3" iface
+  "$tool" -n -L DOCKER-USER >/dev/null 2>&1 || return 0
+  "$tool" -n -L "$ST_DOCKER_GUARD_CHAIN" >/dev/null 2>&1 || "$tool" -N "$ST_DOCKER_GUARD_CHAIN" 2>>"$ST_LOG_FILE" || return 1
+  "$tool" -F "$ST_DOCKER_GUARD_CHAIN" 2>>"$ST_LOG_FILE" || return 1
+  "$tool" -A "$ST_DOCKER_GUARD_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>>"$ST_LOG_FILE" || return 1
+  while IFS= read -r iface; do
+    [[ -n $iface ]] || continue
+    "$tool" -A "$ST_DOCKER_GUARD_CHAIN" -i "$iface" -m conntrack --ctstate NEW -p tcp -m multiport --dports "$allow_ports" -j RETURN 2>>"$ST_LOG_FILE" ||
+      log_warn "Could not add TCP allow rule for ${allow_ports} (${tool}/${iface})."
+    "$tool" -A "$ST_DOCKER_GUARD_CHAIN" -i "$iface" -m conntrack --ctstate NEW -p udp -m multiport --dports "$allow_ports" -j RETURN 2>>"$ST_LOG_FILE" ||
+      log_warn "Could not add UDP allow rule for ${allow_ports} (${tool}/${iface})."
+    "$tool" -A "$ST_DOCKER_GUARD_CHAIN" -i "$iface" -j DROP 2>>"$ST_LOG_FILE" || return 1
+  done <<<"$ifaces"
+  "$tool" -A "$ST_DOCKER_GUARD_CHAIN" -j RETURN 2>>"$ST_LOG_FILE" || return 1
+
+  # Hook into DOCKER-USER AFTER st-isp-fwd if present, else at end/bottom.
+  while "$tool" -D DOCKER-USER -j "$ST_DOCKER_GUARD_CHAIN" 2>/dev/null; do
+    :
+  done
+  if "$tool" -S DOCKER-USER 2>/dev/null | grep -q -- "-j ${ST_ISP_CHAIN_FWD:-st-isp-fwd}"; then
+    "$tool" -I DOCKER-USER 2 -j "$ST_DOCKER_GUARD_CHAIN" 2>>"$ST_LOG_FILE" || return 1
+  else
+    "$tool" -I DOCKER-USER 1 -j "$ST_DOCKER_GUARD_CHAIN" 2>>"$ST_LOG_FILE" || return 1
+  fi
+}
+
+# security_docker_ufw — close the Docker+UFW bypass by managing st-docker-guard
+# in DOCKER-USER (IPv4 + IPv6, persisted via oneshot unit).
 security_docker_ufw() {
   ui_section "Docker + UFW guard (DOCKER-USER)"
   if ! has_cmd docker || ! has_cmd iptables; then
@@ -388,31 +447,110 @@ security_docker_ufw() {
     return 0
   fi
 
-  local iface allow_ports p
-  iface="$(net_default_iface)" || iface=''
-  [[ -n $iface ]] || {
-    log_error "Could not detect default public interface."
+  local ifaces allow_ports
+  ifaces="$(net_public_ifaces)" || ifaces=''
+  [[ -n $ifaces ]] || {
+    log_error "Could not detect any public interface."
     return 1
   }
-  ui_kv "Public interface" "$iface"
+  ui_kv "Public interface(s)" "${ifaces//$'\n'/, }"
   printf 'Docker bypasses UFW by inserting rules before UFW sees packets.\n'
   printf 'This guard keeps established connections and your chosen ports open,\n'
-  printf 'and drops all other unsolicited inbound traffic to containers on %s.\n\n' "$iface"
+  printf 'and drops all other unsolicited inbound traffic to containers.\n\n'
   read -rp "Container ports to keep PUBLIC (e.g. 443,80,8443; empty = cancel): " allow_ports || return 0
   allow_ports="${allow_ports// /}"
   [[ -n $allow_ports ]] || return 0
+  _isp_csv_valid port "$allow_ports" || {
+    log_error "Invalid port list '${allow_ports}'."
+    return 1
+  }
 
-  iptables -F DOCKER-USER 2>>"$ST_LOG_FILE" || return 1
-  iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>>"$ST_LOG_FILE" || return 1
-  iptables -A DOCKER-USER -i "$iface" -m conntrack --ctstate NEW -p tcp -m multiport --dports "$allow_ports" -j RETURN 2>>"$ST_LOG_FILE" ||
-    log_warn "Could not add TCP allow rule for ${allow_ports}."
-  iptables -A DOCKER-USER -i "$iface" -m conntrack --ctstate NEW -p udp -m multiport --dports "$allow_ports" -j RETURN 2>>"$ST_LOG_FILE" ||
-    log_warn "Could not add UDP allow rule for ${allow_ports}."
-  iptables -A DOCKER-USER -i "$iface" -j DROP 2>>"$ST_LOG_FILE" || return 1
-  iptables -A DOCKER-USER -j RETURN 2>>"$ST_LOG_FILE" || return 1
+  _docker_guard_apply_tool iptables "$ifaces" "$allow_ports" || return 1
+  if has_cmd ip6tables; then
+    _docker_guard_apply_tool ip6tables "$ifaces" "$allow_ports" || log_warn "Could not apply IPv6 Docker guard."
+  fi
 
-  printf '%sDOCKER-USER restricted on %s to ports: %s%s\n' "$C_OK" "$iface" "$allow_ports" "$C_RESET"
-  log_info "DOCKER-USER restricted on ${iface} to ports ${allow_ports}."
+  if [[ -d /etc/systemd/system ]] && has_cmd systemctl; then
+    st_track_file "$ST_DOCKER_GUARD_SCRIPT"
+    mkdir -p "$(dirname "$ST_DOCKER_GUARD_SCRIPT")"
+    {
+      printf '#!/usr/bin/env bash\nset -u\n'
+      printf 'for tool in iptables ip6tables; do\n'
+      printf '  command -v "$tool" >/dev/null 2>&1 || continue\n'
+      printf '  "$tool" -n -L DOCKER-USER >/dev/null 2>&1 || continue\n'
+      printf '  "$tool" -n -L %s >/dev/null 2>&1 || "$tool" -N %s\n' "$ST_DOCKER_GUARD_CHAIN" "$ST_DOCKER_GUARD_CHAIN"
+      printf '  "$tool" -F %s\n' "$ST_DOCKER_GUARD_CHAIN"
+      printf '  "$tool" -A %s -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n' "$ST_DOCKER_GUARD_CHAIN"
+      while IFS= read -r iface; do
+        [[ -n $iface ]] || continue
+        printf '  "$tool" -A %s -i %s -m conntrack --ctstate NEW -p tcp -m multiport --dports %s -j RETURN\n' "$ST_DOCKER_GUARD_CHAIN" "$iface" "$allow_ports"
+        printf '  "$tool" -A %s -i %s -m conntrack --ctstate NEW -p udp -m multiport --dports %s -j RETURN\n' "$ST_DOCKER_GUARD_CHAIN" "$iface" "$allow_ports"
+        printf '  "$tool" -A %s -i %s -j DROP\n' "$ST_DOCKER_GUARD_CHAIN" "$iface"
+      done <<<"$ifaces"
+      printf '  "$tool" -A %s -j RETURN\n' "$ST_DOCKER_GUARD_CHAIN"
+      printf '  while "$tool" -D DOCKER-USER -j %s 2>/dev/null; do :; done\n' "$ST_DOCKER_GUARD_CHAIN"
+      printf '  "$tool" -A DOCKER-USER -j %s\n' "$ST_DOCKER_GUARD_CHAIN"
+      printf 'done\n'
+    } >"$ST_DOCKER_GUARD_SCRIPT"
+    chmod 0755 "$ST_DOCKER_GUARD_SCRIPT"
+
+    st_track_file "$ST_DOCKER_GUARD_UNIT"
+    cat >"$ST_DOCKER_GUARD_UNIT" <<EOF
+# Generated by ${ST_NAME} v${ST_VERSION}
+[Unit]
+Description=ServerTools Docker + UFW guard (oneshot, exits after boot)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${ST_DOCKER_GUARD_SCRIPT}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload 2>>"$ST_LOG_FILE" || log_warn "daemon-reload failed."
+    if systemctl enable server-tools-docker-guard.service >/dev/null 2>>"$ST_LOG_FILE"; then
+      manifest_add unit server-tools-docker-guard.service
+    else
+      log_warn "Could not enable boot persistence for Docker guard."
+    fi
+  fi
+
+  printf '%sDOCKER-USER guarded (%s) for ports: %s%s\n' "$C_OK" "$ST_DOCKER_GUARD_CHAIN" "$allow_ports" "$C_RESET"
+  log_info "DOCKER-USER guarded via ${ST_DOCKER_GUARD_CHAIN} for ports ${allow_ports}."
+  return 0
+}
+
+# security_flood_guard — optional L4 hashlimit rate-limit on SSH / panel ports
+# (never applied to multiplexed VPN data ports like 443).
+security_flood_guard() {
+  ui_section "Control-port flood guard (SSH / panel)"
+  has_cmd iptables || {
+    log_error "iptables is required."
+    return 1
+  }
+  local ssh_port ports p
+  ssh_port="$(detect_ssh_port)"
+  printf 'Rate-limits new TCP connections (20/min, burst 30) per source IP on\n'
+  printf 'control ports ONLY. Never add VPN data ports (like 443) here.\n\n'
+  read -rp "Ports to protect [${ssh_port}]: " ports || return 0
+  ports="${ports:-$ssh_port}"
+  ports="${ports// /}"
+  _isp_csv_valid port "$ports" || {
+    log_error "Invalid port list '${ports}'."
+    return 1
+  }
+  while IFS= read -r p; do
+    [[ $p =~ ^[0-9]+$ ]] || continue
+    iptables -D INPUT -p tcp --dport "$p" -m conntrack --ctstate NEW -m hashlimit --hashlimit-name "st-fg-${p}" --hashlimit-above 20/min --hashlimit-burst 30 --hashlimit-mode srcip -j DROP 2>/dev/null || true
+    if iptables -I INPUT 1 -p tcp --dport "$p" -m conntrack --ctstate NEW -m hashlimit --hashlimit-name "st-fg-${p}" --hashlimit-above 20/min --hashlimit-burst 30 --hashlimit-mode srcip -j DROP 2>>"$ST_LOG_FILE"; then
+      printf '  %s/tcp: rate-limited (20/min, burst 30)\n' "$p"
+    else
+      log_warn "Could not add flood guard on port ${p}."
+    fi
+  done < <(ports_split "$ports")
   return 0
 }
 
@@ -428,6 +566,7 @@ security_menu() {
     ui_menu_item 5 "Iran ISP blocker" "block or allow-only Iranian ISP ranges"
     ui_menu_item 6 "Safe SSH port switch" "change SSH port with zero-lockout check"
     ui_menu_item 7 "Docker + UFW guard" "enforce allowed ports on DOCKER-USER"
+    ui_menu_item 8 "Control-port flood guard" "hashlimit rate-limit on SSH / panel ports"
     ui_menu_item 0 "Back"
     read -rp "$(_ui_prompt)" choice || return 0
     case "${choice:-}" in
@@ -454,6 +593,10 @@ security_menu() {
         ;;
       7)
         security_docker_ufw || true
+        ui_pause
+        ;;
+      8)
+        security_flood_guard || true
         ui_pause
         ;;
       0) return 0 ;;

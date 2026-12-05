@@ -16,7 +16,7 @@ jobs:
       - name: Build
         run: bash build.sh
       - name: ShellCheck
-        run: shellcheck dist/server-tools.sh build.sh tests/smoke.sh tests/unit.sh tools/merge-isp.sh
+        run: shellcheck dist/server-tools.sh build.sh tests/smoke.sh tests/unit.sh tests/integration.sh tools/merge-isp.sh
       - name: shfmt (formatting check)
         run: shfmt -i 2 -ci -d src build.sh tests
 
@@ -37,5 +37,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Smoke test (no root paths)
         run: bash tests/smoke.sh
+      - name: Unit & integration tests
+        run: bash tests/unit.sh && bash tests/integration.sh
       - name: Boot as root (--status)
         run: bash dist/server-tools.sh --status --no-color

@@ -2,7 +2,7 @@
 
 ابزار **بهینه‌سازی حرفه‌ای سرور لینوکس** با **مصرف زمان‌اجرای صفر (Zero-Footprint)** — طراحی‌شده برای زیرساخت‌های VPN پرترافیک: نودهای Xray/Reality (`marzban-node`، `pg-node`/Pasarguard، `marznode`)، پنل‌های Marzban/Pasarguard، وایرگارد، `x-ui` و Hiddify — و همچنین بهینه‌سازی عمومی هر سرور لینوکسی.
 
-> نسخهٔ فعلی: **v2.16.0** · تک‌فایل بدون وابستگی خارجی · اجرا با دسترسی `root` · [آخرین نسخه در Releases](https://github.com/Saj-1992/Xray-VPS-Optimizer/releases/latest)  
+> نسخهٔ فعلی: **v2.17.0** · تک‌فایل بدون وابستگی خارجی · اجرا با دسترسی `root` · [آخرین نسخه در Releases](https://github.com/Saj-1992/Xray-VPS-Optimizer/releases/latest)  
 > نسخهٔ ۱ در [`legacy/`](legacy/) فریز شده و دیگر به‌روزرسانی نمی‌شود.
 
 📖 **[راهنمای جامع صفر تا صد و تفسیر کامل پروژه ← docs/GUIDE.md](docs/GUIDE.md)**

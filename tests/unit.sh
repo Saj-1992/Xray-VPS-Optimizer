@@ -190,5 +190,41 @@ rm -f "$bad_cfg"
 t "embedded mci list is not empty" bash -c "source '$DIST' >/dev/null 2>&1; [[ -n \"\$(_isp_embedded mci)\" ]]"
 t "embedded mci has IPv6" bash -c "source '$DIST' >/dev/null 2>&1; _isp_embedded6 mci | grep -q ':'"
 
+# --- v2.16/2.17 features: bridge, anti-flood, NUMA mask, fleet, JSON ----------
+ST_PROFILE='bridge'
+ST_TIER='L'
+ST_CONNTRACK=1048576
+ST_SOMAXCONN=32768
+ST_NETDEV_BACKLOG=65536
+ST_BUF_MB=32
+ST_CC='bbr'
+ST_QDISC='fq_codel'
+ST_ANTI_FLOOD=1
+sysctl_get() { printf '0'; }
+net_public_ifaces() { printf 'eth0\n'; }
+listening_service_ports() { printf '443\n'; }
+rendered_bridge="$(_sysctl_render)"
+t "bridge sets rp_filter=0" grep -q '^net.ipv4.conf.all.rp_filter = 0$' <<<"$rendered_bridge"
+t "bridge sets tcp_be_liberal=1" grep -q '^net.netfilter.nf_conntrack_tcp_be_liberal = 1$' <<<"$rendered_bridge"
+t "tier L forwarding scales netdev_budget=1200" grep -q '^net.core.netdev_budget = 1200$' <<<"$rendered_bridge"
+t "anti-flood sets tcp_synack_retries=2" grep -q '^net.ipv4.tcp_synack_retries = 2$' <<<"$rendered_bridge"
+ST_ANTI_FLOOD=0
+
+eq "cpulist mask 0-3,8-11" "00000f0f" "$(_perf_cpulist_mask '0-3,8-11')"
+eq "cpulist mask 0-1,32-33" "00000003,00000003" "$(_perf_cpulist_mask '0-1,32-33')"
+
+t "cfg anti_flood ok" _config_value_ok anti_flood 1
+f "cfg anti_flood bad" _config_value_ok anti_flood 2
+t "cfg swap_backend ok" _config_value_ok swap_backend zram
+f "cfg swap_backend bad" _config_value_ok swap_backend nfs
+t "cfg rps_mode ok" _config_value_ok rps_mode on
+f "cfg rps_mode bad" _config_value_ok rps_mode maybe
+t "cfg reserved_ports ok" _config_value_ok reserved_ports "443,8443"
+f "cfg reserved_ports bad" _config_value_ok reserved_ports "99999"
+
+if command -v python3 >/dev/null 2>&1; then
+  t "show_status_json valid JSON" bash -c "ST_SOURCE_ONLY=1 source '$DIST' >/dev/null 2>&1; show_status_json | python3 -m json.tool >/dev/null"
+fi
+
 printf 'unit: %d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

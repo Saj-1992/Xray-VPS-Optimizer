@@ -20,9 +20,14 @@ readonly ST_REPO_URL="https://github.com/Saj-1992/Xray-VPS-Optimizer"
 # Filesystem layout (FHS): config in /etc, state and backups in /var/lib,
 # log in /var/log. Nothing is ever written to /tmp (predictable names in
 # world-writable directories are a symlink-attack risk for a root tool).
-readonly ST_ETC_DIR="/etc/server-tools"
+# ST_ROOT is honoured only under ST_TEST_MODE=1 for rootless integration tests.
+_st_root=''
+if [[ ${ST_TEST_MODE:-0} == 1 && -n ${ST_ROOT:-} ]]; then
+  _st_root="${ST_ROOT%/}"
+fi
+readonly ST_ETC_DIR="${_st_root}/etc/server-tools"
 readonly ST_CONFIG_FILE="${ST_ETC_DIR}/config"
-readonly ST_LIB_DIR="/var/lib/server-tools"
+readonly ST_LIB_DIR="${_st_root}/var/lib/server-tools"
 readonly ST_BACKUP_DIR="${ST_LIB_DIR}/backups"
 readonly ST_ORIGINAL_DIR="${ST_BACKUP_DIR}/original"
 readonly ST_MANIFEST_FILE="${ST_LIB_DIR}/manifest.tsv"

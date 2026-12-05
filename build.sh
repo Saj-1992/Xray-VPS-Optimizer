@@ -40,7 +40,8 @@ SOURCES=(
   modules/ipv6.sh
   modules/installer.sh
   modules/fleet.sh
-  modules/tools.sh
+  modules/diag.sh
+  modules/ops.sh
   modules/selfupdate.sh
   modules/optimize.sh
   modules/doctor.sh

@@ -372,6 +372,16 @@ _isp_scope_text() {
 
 # isp_status — what is blocked, how widely, and proof that it works.
 isp_status() {
+  if ((ST_OPT_JSON)); then
+    local ids_csv v4_cnt=0 v6_cnt=0
+    ids_csv="$(config_get isp_ids '')"
+    has_cmd ipset && v4_cnt="$(_isp_set_count "$ST_ISP_SET")"
+    has_cmd ipset && _isp_v6_active && v6_cnt="$(_isp_set_count "$ST_ISP_SET6")"
+    printf '{"blocked":"%s","scope":"%s","whitelist":"%s","ipv4_ranges":%s,"ipv6_ranges":%s}\n' \
+      "$(json_escape "$ids_csv")" "$(json_escape "$(_isp_scope_text)")" \
+      "$(json_escape "$(config_get isp_wl '')")" "${v4_cnt:-0}" "${v6_cnt:-0}"
+    return 0
+  fi
   ui_section "Iran ISP blocker — status"
   local id names=''
   while IFS= read -r id; do

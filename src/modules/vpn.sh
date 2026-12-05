@@ -144,22 +144,49 @@ vpn_measure_mtu() {
   return 0
 }
 
-# _wg_mtu_advice — compare each WireGuard interface with what the path allows.
-_wg_mtu_advice() {
-  has_cmd wg || return 0
+# _tunnel_mtu_advice — compare each tunnel interface (wg*, tun*, tap*, gre*)
+# with what the path allows.
+_tunnel_mtu_advice() {
   ((ST_PMTU > 0)) || return 0
-  local wg_if mtu want
-  want=$((ST_PMTU - 80)) # 60 (IPv4) / 80 (IPv6) bytes of WireGuard overhead; use the safe one
-  for wg_if in $(wg show interfaces 2>/dev/null); do
-    mtu="$(ip -o link show dev "$wg_if" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "mtu") {print $(i + 1); exit}}')"
+  has_cmd ip || return 0
+  local tun_if mtu want overhead
+  while IFS= read -r tun_if; do
+    [[ -n $tun_if ]] || continue
+    case "$tun_if" in
+      wg*) overhead=80 ;;
+      gre*) overhead=24 ;;
+      *) overhead=60 ;;
+    esac
+    want=$((ST_PMTU - overhead))
+    mtu="$(ip -o link show dev "$tun_if" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "mtu") {print $(i + 1); exit}}')"
     [[ $mtu =~ ^[0-9]+$ ]] || continue
     if ((mtu > want)); then
-      printf '  %s  %s has MTU %s but this path carries at most %s — set "MTU = %s" in its config\n' \
-        "$(ui_badge warn)" "$wg_if" "$mtu" "$want" "$want"
+      printf '  %s  %s has MTU %s (recommended <= %s for this path)\n' \
+        "$(ui_badge warn)" "$tun_if" "$mtu" "$want"
+      if ((ST_OPT_BATCH == 0)) && ui_confirm "Set live MTU of ${tun_if} to ${want} now?"; then
+        ip link set dev "$tun_if" mtu "$want" 2>>"$ST_LOG_FILE" &&
+          printf '  %s  %s MTU set to %s\n' "$(ui_badge ok)" "$tun_if" "$want" ||
+          log_warn "Could not set MTU on ${tun_if}."
+      fi
     else
-      printf '  %s  %s MTU %s fits the path\n' "$(ui_badge ok)" "$wg_if" "$mtu"
+      printf '  %s  %s MTU %s fits the path\n' "$(ui_badge ok)" "$tun_if" "$mtu"
     fi
-  done
+  done < <(ip -o link show up 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*//' | grep -E '^(wg|tun|tap|gre)' || true)
+}
+
+_mss_nft_apply() {
+  local mss="$1" expr='rt mtu'
+  ((mss > 0)) && expr="$mss"
+  nft -f - 2>>"$ST_LOG_FILE" <<EOF
+table inet server_tools_mss
+delete table inet server_tools_mss
+table inet server_tools_mss {
+  chain forward {
+    type filter hook forward priority -150; policy accept;
+    tcp flags syn / syn,rst tcp option maxseg size set ${expr}
+  }
+}
+EOF
 }
 
 vpn_mss_clamp() {
@@ -168,8 +195,8 @@ vpn_mss_clamp() {
   printf 'Measures the real path MTU toward the internet, then clamps TCP MSS to what\n'
   printf 'actually fits. Fixes "VPN connects but sites do not load" and the slow,\n'
   printf 'stalling pages that come from silent packet fragmentation.\n\n'
-  if ! has_cmd iptables; then
-    log_error "iptables not available — cannot apply MSS clamping."
+  if ! has_cmd iptables && ! has_cmd nft; then
+    log_error "Neither iptables nor nftables available — cannot apply MSS clamping."
     return 0
   fi
 
@@ -185,10 +212,18 @@ vpn_mss_clamp() {
     printf '\n%sCould not measure the path%s (ICMP filtered or no connectivity) — using automatic clamping.\n' \
       "$C_WARN" "$C_RESET"
   fi
-  _wg_mtu_advice
+  _tunnel_mtu_advice
   ui_confirm_yes "Apply MSS clamping now?" || return 0
 
   config_set mss_value "$mss"
+  if ! has_cmd iptables && has_cmd nft; then
+    _mss_nft_apply "$mss" || {
+      log_error "Could not apply nftables MSS clamping."
+      return 1
+    }
+    printf '%sMSS clamping active via nftables.%s\n' "$C_OK" "$C_RESET"
+    return 0
+  fi
   for tool in iptables ip6tables; do
     has_cmd "$tool" || continue
     _mss_remove_live "$tool"
@@ -247,6 +282,11 @@ vpn_mss_clamp() {
 
 # mss_verify — 0 when the clamp rule is present in the live mangle table.
 mss_verify() {
+  if ! has_cmd iptables && has_cmd nft; then
+    nft list table inet server_tools_mss >/dev/null 2>&1 && return 0
+    [[ -f $ST_MSS_UNIT ]] && return 3
+    return 2
+  fi
   has_cmd iptables || return 2
   local -a rule
   mapfile -t rule < <(_mss_rule 4)

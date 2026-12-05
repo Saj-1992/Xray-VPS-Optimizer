@@ -16,6 +16,7 @@ readonly -a ST_CONFIG_TRANSIENT=(update_check_ts update_latest last_score isp_mo
 # Settings an import is allowed to set.
 readonly -a ST_CONFIG_PORTABLE=(
   dns_primary dns_secondary expected_users last_profile last_tier mss_value qdisc
+  anti_flood reserved_ports swap_backend rps_mode
   isp_ids isp_ports isp_proto isp_wl isp_wports
 )
 
@@ -59,6 +60,10 @@ _config_value_ok() {
   case "$key" in
     expected_users | mss_value) [[ -z $value || $value =~ ^[0-9]+$ ]] ;;
     qdisc) [[ -z $value || $value == fq || $value == fq_codel || $value == cake ]] ;;
+    anti_flood) [[ -z $value || $value == 0 || $value == 1 ]] ;;
+    swap_backend) [[ -z $value || $value == auto || $value == file || $value == zram ]] ;;
+    rps_mode) [[ -z $value || $value == auto || $value == on || $value == off ]] ;;
+    reserved_ports) [[ -z $value ]] || _isp_csv_valid port "$value" ;;
     dns_primary | dns_secondary) [[ -z $value ]] || is_valid_ipv4 "$value" || is_valid_ipv6 "$value" ;;
     last_profile) [[ $value =~ ^[a-z-]*$ ]] ;;
     last_tier) [[ $value =~ ^[A-Za-z-]*$ ]] ;;
@@ -126,4 +131,31 @@ config_import() {
   printf '  kernel tuning:  st go            (or st --auto)\n'
   printf '  ISP blocker:    st isp set <ids> (see: st isp status)\n'
   log_info "Imported ${#keys[@]} setting(s) from ${file}."
+}
+
+# config_diff FILE — compare this host's config against an exported file.
+config_diff() {
+  local file="${1:-}" line key val cur diffs=0
+  [[ -n $file && -r $file ]] || die "Usage: st diff FILE   (compare against a file from --config-export)"
+  ui_section "Config diff vs ${file}"
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%$'\r'}"
+    [[ -z $line || $line == \#* || $line != *=* ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    _config_is_transient "$key" && continue
+    cur="$(config_get "$key" '')"
+    if [[ $cur != "$val" ]]; then
+      printf '  %s%-18s%s here=%s%s%s   file=%s%s%s\n' \
+        "$C_KEY" "$key" "$C_RESET" "$C_WARN" "${cur:-<unset>}" "$C_RESET" "$C_OK" "${val:-<unset>}" "$C_RESET"
+      diffs=$((diffs + 1))
+    fi
+  done <"$file"
+  if ((diffs == 0)); then
+    printf '  %sNo differences%s — this host matches %s.\n' "$C_OK" "$C_RESET" "$file"
+  else
+    printf '\n%d difference(s) found.\n' "$diffs"
+    return 3
+  fi
+  return 0
 }

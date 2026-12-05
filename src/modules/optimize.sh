@@ -90,17 +90,38 @@ _snapshot_counters() {
 snapshot_save() {
   local now
   now="$(_snapshot_counters)" || return 0
-  printf 'taken_at\t%s\n' "$(date '+%F %T')" >"$ST_SNAPSHOT_FILE"
-  printf 'counters\t%s\n' "$now" >>"$ST_SNAPSHOT_FILE"
-  log_debug "baseline snapshot stored"
+  mkdir -p "$(dirname "$ST_SNAPSHOT_FILE")"
+  if [[ ! -f $ST_SNAPSHOT_FILE ]]; then
+    printf '# timestamp\tretrans\tinsegs\toutsegs\tdrops\tconntrack\n' >"$ST_SNAPSHOT_FILE"
+  fi
+  # Migrate legacy 2-line format (taken_at/counters) cleanly if present.
+  if grep -q '^taken_at' "$ST_SNAPSHOT_FILE" 2>/dev/null; then
+    local old_t old_c
+    old_t="$(awk -F'\t' '$1 == "taken_at" {print $2; exit}' "$ST_SNAPSHOT_FILE")"
+    old_c="$(awk -F'\t' '$1 == "counters" {print $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6; exit}' "$ST_SNAPSHOT_FILE")"
+    printf '# timestamp\tretrans\tinsegs\toutsegs\tdrops\tconntrack\n' >"$ST_SNAPSHOT_FILE"
+    [[ -n $old_c ]] && printf '%s\t%s\n' "$old_t" "$old_c" >>"$ST_SNAPSHOT_FILE"
+  fi
+  printf '%s\t%s\n' "$(date '+%F %T')" "$now" >>"$ST_SNAPSHOT_FILE"
+  # Cap history at 20 snapshots (+1 header) while preserving the initial baseline.
+  local count
+  count="$(wc -l <"$ST_SNAPSHOT_FILE" | tr -d '[:space:]')"
+  if ((count > 21)); then
+    {
+      sed -n '1,2p' "$ST_SNAPSHOT_FILE"
+      tail -n 19 "$ST_SNAPSHOT_FILE"
+    } >"${ST_SNAPSHOT_FILE}.tmp" && mv -f "${ST_SNAPSHOT_FILE}.tmp" "$ST_SNAPSHOT_FILE"
+  fi
+  log_debug "snapshot appended (${now})"
 }
 
-# snapshot_report — deltas since the baseline; silent when none was taken.
+# snapshot_report — deltas since the initial baseline (and latest if >1); silent when none.
 snapshot_report() {
   [[ -f $ST_SNAPSHOT_FILE ]] || return 2
   local taken old new
-  taken="$(awk -F'\t' '$1 == "taken_at" {print $2; exit}' "$ST_SNAPSHOT_FILE")"
-  old="$(awk -F'\t' '$1 == "counters" {print $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6; exit}' "$ST_SNAPSHOT_FILE")"
+  taken="$(awk -F'\t' 'NR == 2 {print $1; exit}' "$ST_SNAPSHOT_FILE")"
+  old="$(awk -F'\t' 'NR == 2 {print $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6; exit}' "$ST_SNAPSHOT_FILE")"
+  [[ -n $old ]] || return 2
   new="$(_snapshot_counters)"
 
   local o_re o_in o_out o_drop _o_ct n_re n_in n_out n_drop n_ct
@@ -170,13 +191,40 @@ _optimize_show_plan() {
   fi
 }
 
+# preflight_check — verify host disk headroom, writable config/state dirs, and
+# sysctl availability before mutating anything.
+preflight_check() {
+  local avail_mb
+  avail_mb="$(df -Pm / 2>/dev/null | awk 'NR == 2 {print $4}')" || avail_mb=0
+  if [[ $avail_mb =~ ^[0-9]+$ ]] && ((avail_mb < 50)); then
+    log_error "Insufficient free disk space on / (${avail_mb} MB < 50 MB) — aborting safely."
+    return 1
+  fi
+  if ! mkdir -p "$ST_ETC_DIR" "$ST_LIB_DIR" 2>/dev/null || [[ ! -w $ST_ETC_DIR || ! -w $ST_LIB_DIR ]]; then
+    log_error "Configuration/state directories (${ST_ETC_DIR}, ${ST_LIB_DIR}) are not writable."
+    return 1
+  fi
+  has_cmd sysctl || {
+    log_error "sysctl command is missing — cannot tune kernel."
+    return 1
+  }
+  return 0
+}
+
 # _optimize_run WITH_DNS WITH_SWAP WITH_LIMITS WITH_EXTRAS WITH_PERF WITH_PRIO  (each 0/1)
 _optimize_run() {
   if [[ ${ST_LOCKED:-0} != 1 ]]; then
     st_locked _optimize_run "$@"
     return
   fi
+  preflight_check || return 1
   local with_dns="$1" with_swap="$2" with_limits="$3" with_extras="$4" with_perf="${5:-0}" with_prio="${6:-0}"
+  local b_cc b_qdisc b_ct b_nofile
+  b_cc="$(sysctl_get net.ipv4.tcp_congestion_control)"
+  b_qdisc="$(sysctl_get net.core.default_qdisc)"
+  b_ct="$(sysctl_get net.netfilter.nf_conntrack_max)"
+  b_nofile="$(ulimit -Sn 2>/dev/null || printf '?')"
+
   ST_STEP_RESULTS=()
   ST_STEP_IDX=0
   ST_STEP_TOTAL=$((1 + with_dns + with_swap + with_limits + with_extras + with_perf + with_prio))
@@ -195,11 +243,19 @@ _optimize_run() {
   ((with_extras)) && st_run_step "Journald cap & NTP" extras_apply
   ((with_dns)) && st_run_step "DNS (${ST_DNS1} / ${ST_DNS2})" dns_apply
   st_report_summary
+  # Before -> After Benchmark Card
+  printf '%sBefore -> After:%s CC %s -> %s · Qdisc %s -> %s · Conntrack %s -> %s · nofile %s -> %s\n' \
+    "$C_TITLE" "$C_RESET" \
+    "$b_cc" "$(sysctl_get net.ipv4.tcp_congestion_control)" \
+    "$b_qdisc" "$(sysctl_get net.core.default_qdisc)" \
+    "$b_ct" "$(sysctl_get net.netfilter.nf_conntrack_max)" \
+    "$b_nofile" "$(ulimit -Sn 2>/dev/null || printf '?')"
   # Show what actually answers queries — a written config proves nothing.
   ((with_dns)) && ui_kv "DNS in effect" "$(dns_effective_servers)"
   _offer_service_restart
   config_set last_profile "$ST_PROFILE"
   config_set last_tier "$ST_TIER"
+  ((ST_ANTI_FLOOD)) && config_set anti_flood 1
   backup_prune 10
   return 0
 }

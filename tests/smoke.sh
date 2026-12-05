@@ -51,6 +51,10 @@ bash "$DIST" --help | grep -q -- ' go ' || fail "--help should document go"
 bash "$DIST" --help | grep -q -- 'isp SUB' || fail "--help should document isp"
 bash "$DIST" --help | grep -q -- 'setup APP' || fail "--help should document setup"
 bash "$DIST" --help | grep -q -- '--watch' || fail "--help should document isp live --watch"
+bash "$DIST" --help | grep -q -- 'advise' || fail "--help should document advise"
+bash "$DIST" --help | grep -q -- 'diff FILE' || fail "--help should document diff"
+bash "$DIST" --help | grep -q -- '--anti-flood' || fail "--help should document --anti-flood"
+bash "$DIST" --help | grep -q -- 'bridge' || fail "--help should document bridge profile"
 for list in "${ROOT_DIR}"/data/isp/*.ipv4; do
   [[ -s $list ]] || fail "empty ISP list: $list"
   if grep -qvE '^([0-9]{1,3}[.]){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$' "$list"; then

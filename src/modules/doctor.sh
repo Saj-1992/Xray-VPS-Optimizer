@@ -27,6 +27,8 @@ readonly -a ST_DOCTOR_CHECKS=(
   'MSS clamping|mss_verify|Tools, option 5 (Smart MTU/MSS)'
   'Conntrack NOTRACK|notrack_verify|Network tools, option n'
   'IPv6 disabled|ipv6_verify|Network tools, IPv6 control — disable again'
+  'NTP clock sync|time_verify|timedatectl set-ntp true (or chronyc makestep)'
+  'TLS certificates|certs_check|renew expiring certificate before <7d'
 )
 
 ST_DOCTOR_DRIFT=0
@@ -160,4 +162,65 @@ _port_in_reserved_list() {
     fi
   done < <(ports_split "$2")
   return 1
+}
+
+# doctor_advise — read-only adaptive kernel & traffic advisor (`st advise`).
+# Correlates live TcpExt, Udp, softnet_stat, and conntrack counters into
+# ranked, concrete recommendations with zero runtime footprint.
+doctor_advise() {
+  ui_logo
+  ui_title "Adaptive Kernel & Traffic Advisor"
+  local advice=0
+
+  if [[ -r /proc/net/netstat ]]; then
+    local lo ld
+    IFS=' ' read -r lo ld < <(awk '/^TcpExt:/ {if (!h) {for (i=1;i<=NF;i++) idx[$i]=i; h=1; next} print $idx["ListenOverflows"]+0, $idx["ListenDrops"]+0; exit}' /proc/net/netstat 2>/dev/null) || {
+      lo=0
+      ld=0
+    }
+    if ((lo > 0 || ld > 0)); then
+      printf '  %s  ListenOverflows=%s ListenDrops=%s — raise somaxconn / move up a tier (st go --tier L)\n' \
+        "$(ui_badge warn)" "$lo" "$ld"
+      advice=$((advice + 1))
+    fi
+  fi
+
+  if [[ -r /proc/net/snmp ]]; then
+    local ur us
+    IFS=' ' read -r ur us < <(awk '/^Udp:/ {if (!h) {for (i=1;i<=NF;i++) idx[$i]=i; h=1; next} print $idx["RcvbufErrors"]+0, $idx["SndbufErrors"]+0; exit}' /proc/net/snmp 2>/dev/null) || {
+      ur=0
+      us=0
+    }
+    if ((ur > 0 || us > 0)); then
+      printf '  %s  UDP buffer errors (Rcv=%s Snd=%s) — raise rmem_max/wmem_max for QUIC/WireGuard\n' \
+        "$(ui_badge warn)" "$ur" "$us"
+      advice=$((advice + 1))
+    fi
+  fi
+
+  if [[ -r /proc/net/softnet_stat ]]; then
+    local sq
+    sq="$(awk '{s += strtonum("0x" $3)} END {print s+0}' /proc/net/softnet_stat 2>/dev/null)" || sq=0
+    if ((sq > 100)); then
+      printf '  %s  SoftIRQ time_squeeze=%s — enable RPS/XPS and higher netdev_budget (st go --tier L)\n' \
+        "$(ui_badge warn)" "$sq"
+      advice=$((advice + 1))
+    fi
+  fi
+
+  local ct_cnt ct_max
+  ct_cnt="$(sysctl_get net.netfilter.nf_conntrack_count)"
+  ct_max="$(sysctl_get net.netfilter.nf_conntrack_max)"
+  if [[ $ct_cnt =~ ^[0-9]+$ && $ct_max =~ ^[0-9]+$ && $ct_max -gt 0 ]]; then
+    if ((ct_cnt * 100 / ct_max >= 70)); then
+      printf '  %s  Conntrack at %d%% (%s/%s) — raise --users or exempt Xray ports with NOTRACK\n' \
+        "$(ui_badge warn)" "$((ct_cnt * 100 / ct_max))" "$ct_cnt" "$ct_max"
+      advice=$((advice + 1))
+    fi
+  fi
+
+  if ((advice == 0)); then
+    printf '  %s  No kernel bottlenecks detected in live counters.\n' "$(ui_badge ok)"
+  fi
+  return 0
 }
