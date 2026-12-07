@@ -2861,6 +2861,63 @@ EOF
     fi
   fi
 
+  # Persist default-ulimits for Docker containers so recreated/restarted nodes
+  # inherit nofile=1048576 automatically (without restarting Docker mid-run).
+  if has_cmd docker && [[ -z $_st_root ]]; then
+    local daemon='/etc/docker/daemon.json'
+    if [[ ! -f $daemon ]]; then
+      st_track_file "$daemon"
+      mkdir -p "$(dirname "$daemon")"
+      cat >"$daemon" <<'EOF'
+{
+  "default-ulimits": {
+    "nofile": { "Name": "nofile", "Soft": 1048576, "Hard": 1048576 }
+  }
+}
+EOF
+      log_info "Created ${daemon} with default-ulimits nofile=1048576."
+    elif ! grep -q 'default-ulimits' "$daemon" 2>/dev/null; then
+      local tmp="${daemon}.st-tmp"
+      if has_cmd python3; then
+        python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+data["default-ulimits"] = {"nofile": {"Name": "nofile", "Soft": 1048576, "Hard": 1048576}}
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+' "$daemon" "$tmp" 2>>"$ST_LOG_FILE" || rm -f "$tmp"
+      elif has_cmd jq; then
+        jq '. + {"default-ulimits":{"nofile":{"Name":"nofile","Soft":1048576,"Hard":1048576}}}' "$daemon" >"$tmp" 2>>"$ST_LOG_FILE" || rm -f "$tmp"
+      fi
+      if [[ -s $tmp ]]; then
+        st_track_file "$daemon"
+        mv -f "$tmp" "$daemon"
+        log_info "Merged default-ulimits nofile=1048576 into ${daemon}."
+      fi
+    fi
+  fi
+
+  # Raise nofile live on all already-running proxy services/containers too.
+  if has_cmd prlimit && declare -F priority_detect >/dev/null 2>&1; then
+    priority_detect
+    local svc entry engine name pid
+    for svc in "${ST_PRIO_SVC_TARGETS[@]-}"; do
+      [[ -n $svc ]] || continue
+      while IFS= read -r pid; do
+        [[ -n $pid ]] && prlimit --pid "$pid" --nofile=1048576:1048576 2>>"$ST_LOG_FILE" || true
+      done < <(_prio_service_pids "$svc")
+    done
+    for entry in "${ST_PRIO_CTR_TARGETS[@]-}"; do
+      [[ -n $entry ]] || continue
+      IFS=$'\t' read -r engine name <<<"$entry"
+      while IFS= read -r pid; do
+        [[ -n $pid ]] && prlimit --pid "$pid" --nofile=1048576:1048576 2>>"$ST_LOG_FILE" || true
+      done < <(_prio_container_pids "$engine" "$name")
+    done
+  fi
+
   log_info "nofile limits set to 1048576 (PAM + systemd drop-in)."
   return 0
 }
@@ -4558,7 +4615,8 @@ priority_detect() {
       [[ -n $unit ]] || continue
       svc="${unit%.service}"
       case "$svc" in
-        xray | xray@* | x-ui | sing-box | sing-box@* | hysteria-server | hysteria@*)
+        xray | xray@* | x-ui | sing-box | sing-box@* | hysteria-server | hysteria@* | \
+          marzban-node | marznode | pg-node | pasarguard | remnanode | openvpn | openvpn@*)
           ST_PRIO_SVC_TARGETS+=("$svc")
           ;;
       esac
@@ -4720,6 +4778,12 @@ priority_apply() {
       [[ -n $pid ]] || continue
       if _prio_boost_pid "$pid"; then
         boosted=$((boosted + 1))
+      fi
+      # Raise the open-file ceiling of the running container process too, so it
+      # takes effect immediately AND survives reboots via server-tools-boost.
+      if has_cmd prlimit; then
+        prlimit --pid "$pid" --nofile="${ST_PRIO_NOFILE}:${ST_PRIO_NOFILE}" 2>>"$ST_LOG_FILE" ||
+          log_warn "Could not raise nofile of container PID ${pid} live."
       fi
     done < <(_prio_container_pids "$engine" "$name")
     "$engine" update --cpu-shares "$ST_PRIO_CPU_SHARES" "$name" >/dev/null 2>>"$ST_LOG_FILE" ||

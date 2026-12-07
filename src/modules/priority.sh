@@ -36,7 +36,8 @@ priority_detect() {
       [[ -n $unit ]] || continue
       svc="${unit%.service}"
       case "$svc" in
-        xray | xray@* | x-ui | sing-box | sing-box@* | hysteria-server | hysteria@*)
+        xray | xray@* | x-ui | sing-box | sing-box@* | hysteria-server | hysteria@* | \
+          marzban-node | marznode | pg-node | pasarguard | remnanode | openvpn | openvpn@*)
           ST_PRIO_SVC_TARGETS+=("$svc")
           ;;
       esac
@@ -198,6 +199,12 @@ priority_apply() {
       [[ -n $pid ]] || continue
       if _prio_boost_pid "$pid"; then
         boosted=$((boosted + 1))
+      fi
+      # Raise the open-file ceiling of the running container process too, so it
+      # takes effect immediately AND survives reboots via server-tools-boost.
+      if has_cmd prlimit; then
+        prlimit --pid "$pid" --nofile="${ST_PRIO_NOFILE}:${ST_PRIO_NOFILE}" 2>>"$ST_LOG_FILE" ||
+          log_warn "Could not raise nofile of container PID ${pid} live."
       fi
     done < <(_prio_container_pids "$engine" "$name")
     "$engine" update --cpu-shares "$ST_PRIO_CPU_SHARES" "$name" >/dev/null 2>>"$ST_LOG_FILE" ||
