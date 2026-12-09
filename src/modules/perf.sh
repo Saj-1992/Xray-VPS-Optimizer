@@ -217,17 +217,18 @@ perf_apply() {
     rc=3
   fi
 
+  local iface_label="${ifaces//$'\n'/, }"
   if ((rps)); then
-    log_note "RPS/RFS/XPS spread across ${cores} core(s) on ${iface} (single/low-queue NIC)."
-  elif [[ -n $iface ]]; then
-    log_note "RPS skipped — ${iface} already has enough hardware queues."
+    log_note "RPS/RFS/XPS spread across ${cores} core(s) on ${iface_label:-NIC} (single/low-queue NIC)."
+  elif [[ -n $iface_label ]]; then
+    log_note "RPS skipped — ${iface_label} already has enough hardware queues."
   fi
   if ((unavail > 0)); then
     log_note "${unavail} target(s) were read-only and left as-is."
     ((rc == 0)) && rc=3
   fi
 
-  log_info "perf applied: applied=${applied} unavail=${unavail} rps=${rps} cores=${cores} iface=${iface:-none}."
+  log_info "perf applied: applied=${applied} unavail=${unavail} rps=${rps} cores=${cores} ifaces=${iface_label:-none}."
   return "$rc"
 }
 

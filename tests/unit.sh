@@ -212,6 +212,7 @@ ST_ANTI_FLOOD=0
 
 eq "cpulist mask 0-3,8-11" "00000f0f" "$(_perf_cpulist_mask '0-3,8-11')"
 eq "cpulist mask 0-1,32-33" "00000003,00000003" "$(_perf_cpulist_mask '0-1,32-33')"
+t "perf_apply strict nounset safe" bash -c "set -u; ST_SOURCE_ONLY=1 source '$DIST' >/dev/null 2>&1; net_public_ifaces() { printf 'eth0\n'; }; _perf_plan() { printf '/dev/null\tok\n'; }; has_cmd() { [[ \$1 != systemctl ]]; }; rc=0; perf_apply >/dev/null 2>&1 || rc=\$?; ((rc == 0 || rc == 3))"
 
 t "cfg anti_flood ok" _config_value_ok anti_flood 1
 f "cfg anti_flood bad" _config_value_ok anti_flood 2
