@@ -5,7 +5,7 @@ for high-traffic VPN infrastructure: Xray/Reality nodes (`marzban-node`,
 `pg-node`/Pasarguard, `marznode`), Marzban/Pasarguard panels, WireGuard, `x-ui`,
 and Hiddify — as well as general-purpose tuning of any Linux server.
 
-> Current version: **v2.17.0** · single file, no runtime dependencies, run as `root` · [Latest release](https://github.com/Saj-1992/Xray-VPS-Optimizer/releases/latest)  
+> Current version: **v2.18.0** · single file, no runtime dependencies, run as `root` · [Latest release](https://github.com/Saj-1992/Xray-VPS-Optimizer/releases/latest)  
 > Version 1 is frozen under [`legacy/`](legacy/) and no longer updated.
 
 📖 **[Full 0-to-100 guide & project overview (Persian) ← docs/GUIDE.md](docs/GUIDE.md)**

@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.18.0] — 2026-12-09
+
+### Fixed
+
+- **`perf_apply` (`iface: unbound variable`)**: replaced leftover `${iface}` references in `src/modules/perf.sh` with `${iface_label}` for multi-NIC runs under `set -u`.
+- **Node `nofile` persistence & live enforcement**: `limits_apply` now persists `default-ulimits` (`1048576`) into `/etc/docker/daemon.json` and applies `prlimit` live; `priority_apply` and `priority_detect` now cover container PIDs and native node services (`marzban-node`, `marznode`, `pg-node`, `pasarguard`, `remnanode`, `openvpn`).
+
 ## [2.17.0] — 2026-12-05
 
 Full 30-item expert panel engineering & reliability upgrade.
